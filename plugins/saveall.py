@@ -29,6 +29,45 @@ from config import ADMINS
 
 logger = logging.getLogger(__name__)
 
+
+# --- Upload timeouts -------------------------------------------------------------------------
+# The library uploads big files as 512 KB pieces, 8 at once, and gives each piece only 15 s.
+# On a busy connection 8 queued pieces take longer than that, so pieces time out and get
+# re-sent, which makes the connection busier still ("Failed to invoke upload.SaveBigFilePart
+# after 10 retries"). Give upload pieces more time so slow-but-working uploads finish.
+from ftmgram.session import Session  # noqa: E402
+
+UPLOAD_TIMEOUT = int(os.environ.get("SAVEALL_UPLOAD_TIMEOUT", "60"))  # seconds per piece
+UPLOAD_RETRIES = 5
+_UPLOAD_QUERIES = (raw.functions.upload.SaveBigFilePart, raw.functions.upload.SaveFilePart)
+
+if not getattr(Session.invoke, "_saveall_patched", False):
+    _original_invoke = Session.invoke
+
+    async def _invoke(self, query, *args, **kwargs):
+        if isinstance(query, _UPLOAD_QUERIES) and not args:
+            kwargs["timeout"] = max(kwargs.get("timeout") or 0, UPLOAD_TIMEOUT)
+            kwargs.setdefault("retries", UPLOAD_RETRIES)
+        return await _original_invoke(self, query, *args, **kwargs)
+
+    _invoke._saveall_patched = True
+    Session.invoke = _invoke
+
+
+class _ShortUploadErrors(logging.Filter):
+    """A piece that still fails is re-sent when Telegram asks for it, so the file is not lost:
+    log one short line instead of a full traceback per piece."""
+
+    def filter(self, record):
+        if record.exc_info and isinstance(record.exc_info[1], TimeoutError):
+            record.msg, record.args, record.exc_info, record.exc_text = (
+                "Upload piece timed out; it will be sent again automatically", None, None, None)
+            record.levelno, record.levelname = logging.WARNING, "WARNING"
+        return True
+
+
+logging.getLogger("ftmgram.methods.advanced.save_file").addFilter(_ShortUploadErrors())
+
 # SAVEALL_DIR lets Colab keep progress on Google Drive between sessions
 STATE_DIR = Path(os.environ.get("SAVEALL_DIR", "."))
 STATE_DIR.mkdir(parents=True, exist_ok=True)
